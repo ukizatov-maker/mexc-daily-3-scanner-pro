@@ -2,7 +2,7 @@ import os,time,json,threading,statistics as st,math,datetime
 from urllib.request import urlopen,Request
 from urllib.parse import urlsplit
 from http.server import ThreadingHTTPServer,BaseHTTPRequestHandler
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 L=threading.RLock()
 S={'status':'Запуск','total':0,'checked':0,'errors':0,'quotes':{},'quote_time':0,'signals':{},'journal':[],'day':'','pnl':0,'capital':1000}
 FEE=.002
@@ -68,6 +68,7 @@ def analyze(s,tf):
   key=s+' '+tf
   if S['signals'].get(key,{}).get('anchor')==t:return
   roll()
+  S['signals'][key]={'symbol':s,'tf':tf,'pattern':pattern,'side':'LONG' if sign==1 else 'SHORT','entry':p,'sl':p-sign*risk,'tp':p+sign*reward,'rr':3,'risk':0,'anchor':t,'time':now,'expires':now+min(step,120),'result':'WATCH'}
   if not allowed() or any(j['symbol']==s and j['result']=='OPEN' for j in S['journal']):return
   qty=min(5/(risk+FEE*p),max(0,1000-sum(j['qty']*j['entry'] for j in S['journal'] if j['result']=='OPEN'))/p)
   if qty*p<10:return
@@ -79,22 +80,41 @@ def task(s,tf):
  except Exception as e:
   with L:S['errors']+=1;S['error']=str(e)[:160]
  finally:
-  with L:S['checked']+=1
-def scan():
- cycle=0
- with ThreadPoolExecutor(max_workers=4) as pool:
+  with L:
+   S['progress'][tf]['checked']+=1
+   S['checked']=sum(x['checked'] for x in S['progress'].values())
+S['progress']={tf:{'checked':0,'total':0} for tf in ('Min1','Min5','Min15')}
+gate=threading.Lock()
+next_request=0
+def paced_task(s,tf):
+ global next_request
+ with gate:
+  wait=max(0,next_request-time.monotonic())
+  if wait:time.sleep(wait)
+  next_request=time.monotonic()+.12
+ task(s,tf)
+def scan_tf(tf):
+ with ThreadPoolExecutor(max_workers=3) as pool:
   while True:
    try:
     d=get('detail');active={x['symbol'] for x in d if x.get('quoteCoin')=='USDT' and x.get('state')==0}
     with L:
-     symbols=sorted(active,key=lambda s:S['quotes'].get(s,{}).get('volume',0),reverse=True);S['total']=len(symbols);S['checked']=0;tf=['Min1','Min5','Min15'][cycle%3];S['status']='Сканирование '+tf
-    for i in range(0,len(symbols),4):
-     list(pool.map(lambda s:task(s,tf),symbols[i:i+4]));time.sleep(.45)
-     if i%100==0:print('SCAN',tf,i,len(symbols),flush=True)
-    cycle+=1
-   except Exception as e:S['status']='Ошибка источника';S['error']=str(e)[:160];time.sleep(10)
+     symbols=sorted(active,key=lambda s:S['quotes'].get(s,{}).get('volume',0),reverse=True)
+     S['progress'][tf]={'checked':0,'total':len(symbols)}
+     S['total']=sum(x['total'] for x in S['progress'].values())
+     S['status']='Параллельно 1m / 5m / 15m'
+    for i in range(0,len(symbols),12):
+     futures=[pool.submit(paced_task,s,tf) for s in symbols[i:i+12]]
+     for f in as_completed(futures):f.result()
+    print('SCAN COMPLETE',tf,len(symbols),flush=True)
+   except Exception as e:
+    with L:S['error']=str(e)[:160];S['errors']+=1
+    time.sleep(10)
+def scan():
+ for tf in ('Min1','Min5','Min15'):
+  threading.Thread(target=scan_tf,args=(tf,),daemon=True).start()
 HTML="""<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MEXC DAILY 3% PRO</title><style>*{box-sizing:border-box}body{background:#101827;color:#eee;font:15px system-ui;padding:12px;max-width:700px;margin:auto;overflow-wrap:anywhere}article,section,details{background:#202d40;padding:12px;border-radius:12px;margin:9px 0}b{font-size:19px}small{color:#b9c5d6}.long{color:#62df99}.short{color:#ff8888}</style><h2>MEXC DAILY 3% PRO</h2><section id="stats"></section><p id="status"></p><h3>Активные сигналы</h3><div id="rows"></div><details><summary>Журнал виртуальных сделок</summary><div id="journal"></div></details><small>Депозит 1000 USDT, цель 30, лимит 20, риск до 5 на сделку. UTC. Расходы 0,2% номинала. Журнал в памяти. Проверка по снимкам котировок, не реальные исполнения. Лимит не гарантирует защиту от гэпов.</small><script>
-const $=x=>document.getElementById(x),f=x=>Number(x).toLocaleString('ru-RU',{maximumSignificantDigits:10});async function load(){try{let d=await(await fetch('/api')).json();$('stats').textContent='Депозит 1000 USDT | Цель +30 | Лимит −20 | Сегодня '+f(d.pnl)+' USDT | '+(d.allowed?'Поиск разрешён':'Пауза по Risk Guard');$('status').textContent=d.status+' '+d.checked+'/'+d.total+' | Котировки '+Object.keys(d.quotes).length+' | Возраст '+Math.round(Date.now()/1000-d.quote_time)+'с | Ошибок '+d.errors;$('rows').replaceChildren();let rows=d.journal.filter(j=>j.result==='OPEN').reverse();for(let j of rows){let e=document.createElement('article'),b=document.createElement('b');b.className=j.side==='LONG'?'long':'short';b.textContent=j.symbol+' '+j.side;e.append(b);let p=document.createElement('p');p.textContent=j.pattern+' | '+j.tf+' | '+new Date(j.time*1000).toLocaleTimeString();e.append(p);for(let [k,v] of [['Вход',j.entry],['Сейчас',d.quotes[j.symbol]?.p],['Stop Loss',j.sl],['Take Profit',j.tp],['RR',j.rr],['Риск USDT',j.risk]]){let a=document.createElement('div');a.textContent=k+': '+(v==null?'—':f(v));e.append(a)}$('rows').append(e)}if(!rows.length)$('rows').textContent='Нет подтверждённых сигналов';$('journal').replaceChildren();for(let j of d.journal.slice(-100).reverse()){let p=document.createElement('p');p.textContent=j.symbol+' '+j.side+' '+j.pattern+' '+j.result+' '+(j.pnl==null?'':f(j.pnl)+' USDT');$('journal').append(p)}}catch(e){$('status').textContent='Ошибка связи'}}load();setInterval(load,3000)
+const $=x=>document.getElementById(x),f=x=>Number(x).toLocaleString('ru-RU',{maximumSignificantDigits:10});async function load(){try{let d=await(await fetch('/api')).json();$('stats').textContent='Депозит 1000 USDT | Цель +30 | Лимит −20 | Сегодня '+f(d.pnl)+' USDT | '+(d.allowed?'Поиск разрешён':'Пауза по Risk Guard');$('status').textContent=d.status+' '+Object.entries(d.progress).map(([k,v])=>k+': '+v.checked+'/'+v.total).join(' | ')+' | Котировки '+Object.keys(d.quotes).length+' | Возраст '+Math.round(Date.now()/1000-d.quote_time)+'с | Ошибок '+d.errors;$('rows').replaceChildren();let rows=[...d.journal.filter(j=>j.result==='OPEN'),...Object.values(d.signals).filter(j=>j.result==='WATCH'&&j.expires>Date.now()/1000)].sort((a,b)=>b.time-a.time);for(let j of rows){let e=document.createElement('article'),b=document.createElement('b');b.className=j.side==='LONG'?'long':'short';b.textContent=j.symbol+' '+j.side;e.append(b);let p=document.createElement('p');p.textContent=(j.result==='WATCH'?'Наблюдение, не виртуальный вход | ':'Виртуальная позиция | ')+j.pattern+' | '+j.tf+' | '+new Date(j.time*1000).toLocaleTimeString();e.append(p);for(let [k,v] of [['Вход',j.entry],['Сейчас',d.quotes[j.symbol]?.p],['Stop Loss',j.sl],['Take Profit',j.tp],['RR',j.rr],['Риск USDT',j.risk]]){let a=document.createElement('div');a.textContent=k+': '+(v==null?'—':f(v));e.append(a)}$('rows').append(e)}if(!rows.length)$('rows').textContent='Нет подтверждённых сигналов';$('journal').replaceChildren();for(let j of d.journal.slice(-100).reverse()){let p=document.createElement('p');p.textContent=j.symbol+' '+j.side+' '+j.pattern+' '+j.result+' '+(j.pnl==null?'':f(j.pnl)+' USDT');$('journal').append(p)}}catch(e){$('status').textContent='Ошибка связи'}}load();setInterval(load,3000)
 </script></html>"""
 class H(BaseHTTPRequestHandler):
  def do_HEAD(self):self.reply(False)
