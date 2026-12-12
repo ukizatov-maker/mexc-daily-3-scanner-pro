@@ -1,0 +1,1 @@
+# mexc-daily-3-scanner-pro
